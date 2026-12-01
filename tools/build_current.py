@@ -7,7 +7,8 @@ fetches the AMBE codec.
 
     python3 tools/build_current.py [--tree build/current] [--cross PREFIX] [--jobs N]
 
-The image is TREE/build/dm32/rfoundry_dm32.bin; package it with TREE/tools/release.py.
+The image is TREE/build/BOARD/rfoundry_BOARD.bin (BOARD is dm32 unless --board db25d); package it with
+TREE/tools/release.py.
 """
 import argparse
 import os
@@ -23,6 +24,10 @@ UPSTREAM = 'https://github.com/RadioFoundry/RadioFoundry.git'
 PATCH_DIR = ROOT / 'integration/current'
 VARIANT_DIR = ROOT / 'integration/variants'
 RELEASE_VARIANTS = ('full', 'multimode', 'dmr-fm')
+# Applied after every other patch, on --board db25d only
+DB25D_PATCHES = ('db25d-radiofoundry-769.patch', 'db25d-features.patch')
+# Both radios are HR_C7000 (C-SKY CK803S) boards in RadioFoundry; the patches build for either
+BOARDS = ('dm32', 'db25d')
 OPTIONAL_MODULES = {
 	'aprs': 'APRS', 'dstar': 'DSTAR', 'm17': 'M17', 'mdc1200': 'MDC1200',
 	'nxdn': 'NXDN', 'p25': 'P25', 'rssi-graph': 'RSSI_GRAPH', 'ysf': 'YSF',
@@ -177,7 +182,7 @@ def out(*args, cwd=None):
 	return subprocess.check_output([str(a) for a in args], cwd=cwd, text=True).strip()
 
 
-def prepare(tree, dstar=False):
+def prepare(tree, dstar=False, board='dm32'):
 	if not (tree / '.git').exists():
 		tree.mkdir(parents=True, exist_ok=True)
 		if any(tree.iterdir()):
@@ -289,6 +294,10 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'vox-talkaround-nxdn-ran-only.patch', cwd=tree)
 	# Keep live caller and destination names visible in monitored and Large Text Home layouts (#174).
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue174-home-caller.patch', cwd=tree)
+	if board == 'db25d':
+		# DB25-D PRO: upstream's later DB25-D fixes (no TX at power-on, squelch) and the fork's software-only features
+		for patch in DB25D_PATCHES:
+			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
@@ -315,6 +324,8 @@ def main():
 	                help='dedicated build directory (must be empty on first use)')
 	ap.add_argument('--cross', default=os.environ.get('CROSS', str(ROOT / 'toolchain/bin/csky-elf-')))
 	ap.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
+	ap.add_argument('--board', choices=BOARDS, default='dm32',
+	                help='target radio: dm32 (Baofeng DM-32UV) or db25d (Radioddity DB25-D PRO, same HR_C7000 SoC)')
 	ap.add_argument('--variant', choices=RELEASE_VARIANTS, default='full', help='firmware preset')
 	ap.add_argument('--without', action='append', choices=OPTIONAL_MODULES, default=[], metavar='MODULE',
 	                help='omit a module (repeatable): ' + ', '.join(OPTIONAL_MODULES))
@@ -344,7 +355,7 @@ def main():
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
-	prepare(tree, dstar)
+	prepare(tree, dstar, args.board)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
@@ -354,7 +365,7 @@ def main():
 	bench_options = ()
 	if args.bench_tx_1p25m:
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
-		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
+		bench_options = (f'BUILD=build/{args.board}{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
 	custom = args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
 	preset = 'custom' if custom else args.variant
@@ -363,7 +374,7 @@ def main():
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
 	options.update({name: 'y' if key in args.with_modules else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
-	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
+	run('make', '-j%d' % args.jobs, 'BOARD=' + args.board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, 'all', 'stack-check', cwd=tree)
 

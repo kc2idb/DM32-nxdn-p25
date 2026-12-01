@@ -1,0 +1,41 @@
+diff --git a/boards/db25d/config.mk b/boards/db25d/config.mk
+index 6001425..b5969c5 100644
+--- a/boards/db25d/config.mk
++++ b/boards/db25d/config.mk
+@@ -91,3 +91,12 @@ BOARD_REQUIRED := FM
+ # there is no room for a 16 px line, and the CJK face must not be built in (docs/build-config.md)
+ BOARD_UNSUPPORTED += LANG_ZH	# a Chinese line needs 16 px; this layout draws its words in a smaller font
+ BOARD_UNSUPPORTED += LANG_DEFAULT_ZH	# needs LANG_ZH
++
++# DM32-nxdn-p25 port (DB25-D PRO): the fork's software-only features, enabled on the DM-32UV in its boards/dm32/config.mk.
++# None needs board glue: the NXDN scrambler and P25 DES run in the air engines on the shared HR_C7000 air interface,
++# the RSSI graph reads hal_radio_t.status() like every other screen.
++CONFIG_RSSI_GRAPH ?= y
++CONFIG_P25_DES ?= $(if $(and $(filter y,$(CONFIG_P25)),$(filter y,$(CONFIG_AIR_AES))),y,n)
++CONFIG_NXDN_SCRAMBLER ?= $(CONFIG_NXDN)
++# Not ported (DM-32UV-only in the fork): TONE_SCAN needs a rx_tone_test hook for the BK4819; STARTUP_PIN needs number
++# keys; UI_KAWAII and SPLASH_IMAGE are 240x320 art; DIGITAL_RX_TRIM is for the DM-32's analog volume knob
+diff --git a/boards/db25d/freertos_board.h b/boards/db25d/freertos_board.h
+new file mode 100644
+index 0000000..e10e30e
+--- /dev/null
++++ b/boards/db25d/freertos_board.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// DB25-D PRO RTOS settings read before platform/hrc7000/FreeRTOSConfig.h (its defaults follow)
++#ifndef FREERTOS_BOARD_H
++#define FREERTOS_BOARD_H
++
++// DM32-nxdn-p25 port: as the fork's boards/dm32/freertos_board.h, a preset without all of P25, NXDN and YSF lets LTO
++// inline deeper frames into the start, radio and UI tasks (make stack-check: the DMR + FM preset was 12, 52 and 448
++// bytes over). Give those three tasks the DM-32's larger stacks and the heap the same 1,280 bytes for them, on top of
++// the platform's 40 KB default
++#if !(CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF)
++#define configTOTAL_HEAP_SIZE	(40 * 1024 + 1280)
++#define START_TASK_STACK	704
++#define RADIO_TASK_STACK	832
++#define UI_TASK_STACK_WORDS	688
++#endif
++
++#endif

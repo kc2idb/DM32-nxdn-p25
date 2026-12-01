@@ -1,0 +1,1276 @@
+Backport of RadioFoundry 384ae0c0 (#769, MIT): DB25-D mic PTT, squelch and start-up fixes
+Fixes the DB25-D keying TX at power-on (RadioFoundry #716). Applied on --board db25d builds only.
+Conflicts with the fork's DM-32 squelch changes resolved by hand (fd6818.h, fd6818Test.c, boards/dm32/board.mk);
+boards/db25d/board.c also includes rfchip_db25d.h, which an earlier upstream commit added.
+
+diff --git a/boards/db25d/board.c b/boards/db25d/board.c
+index b51166e..8721613 100644
+--- a/boards/db25d/board.c
++++ b/boards/db25d/board.c
+@@ -7,6 +7,7 @@
+ #include "dmr_db25d.h"
+ #include "pins.h"
+ #include "platform.h"
++#include "rfchip_db25d.h"
+ #if CONFIG_NET_PPP
+ #include "hostlink/hostlink_ppp.h"
+ #endif
+@@ -99,6 +100,7 @@ const board_t board = {
+ 	.side_key_names = side_key_names,
+ 	.side_key_count = sizeof(side_keys),
+ 	.radio = &db25d_radio,
++	.chip_reg = db25d_chip_reg,
+ 	.power = &db25d_power,
+ #if CONFIG_GPS
+ 	.gps = &hrc_gps,	// CAP_GPS: the module is fitted, but say so only once it has been heard
+@@ -136,6 +138,15 @@ const board_t board = {
+ #define DIPLEX0_UART1		((1u << 9) | (1u << 10))	// UART1 RXD / TXD
+ #define DIPLEX1_SPK_GPIO	((1u << 11) | (1u << 12))	// the speaker route pins as GPIOs, as the stock firmware
+ #define DIPLEX2_LCD_GPIO	(0x3Fu << 3)			// the LCD pins (PTC2-PTC7) as GPIOs, as the stock firmware
++// The RF switch and supply pins as GPIOs: DIPLEX1 bits 9-18 (PTA23-PTA27, with the speaker enables' bits 11-12), 23-24
++// (PTA30) and 27-29 (PTB2-PTB4); DIPLEX2 bits 22-23 (PTC18, PTC19). GPIO is the reset value, set in case a loader gave
++// a pad to its peripheral: the RX and TX paths would be dead (hardware-db25d.md 3.2)
++#define DIPLEX1_RF_GPIO		((0x3FFu << 9) | (3u << 23) | (7u << 27))
++#define DIPLEX2_RF_GPIO		(3u << 22)
++#define DIPLEX2_PTT2_GPIO	(1u << 15)			// PTC11, the hand mic PTT, as a GPIO (the reset value; set in case a loader changed it)
++// PTC11's pad pull-up (IOMGR_REN1 bit 9, the LCD_DB4 pad; 0 = on). Without it the line floats with no mic in the jack
++// and reads low, or picks up a level from the programming cable (hardware-db25d.md 3.3)
++#define REN1_PTT2_PULLUP	(1u << 9)
+ 
+ // The power latch is driven high before anything else so the radio stays on once the power key is let go
+ static void io_init(void)
+@@ -143,9 +154,9 @@ static void io_init(void)
+ 	hrc_pin_out(PIN_POWER_LATCH, true);
+ 
+ 	IO_DIPLEX0 &= ~DIPLEX0_UART1;
+-	IO_DIPLEX1 |= DIPLEX1_SPK_GPIO;
++	IO_DIPLEX1 |= DIPLEX1_SPK_GPIO | DIPLEX1_RF_GPIO;
+ 	// The three DAC outputs on their pins, as the stock firmware
+-	IO_DIPLEX2 = (IO_DIPLEX2 | DIPLEX2_LCD_GPIO) & ~(IO_DIPLEX2_DAC_A | IO_DIPLEX2_DAC_B | IO_DIPLEX2_DAC_C);
++	IO_DIPLEX2 = (IO_DIPLEX2 | DIPLEX2_LCD_GPIO | DIPLEX2_PTT2_GPIO | DIPLEX2_RF_GPIO) & ~(IO_DIPLEX2_DAC_A | IO_DIPLEX2_DAC_B | IO_DIPLEX2_DAC_C);
+ 
+ 	// Outputs at their safe levels: transmitter off, receiver paths off, speaker muted, chip selects high
+ 	hrc_pin_out(PIN_NAND_CS, true);
+@@ -175,6 +186,7 @@ static void io_init(void)
+ 
+ 	hrc_pin_in(PIN_RF_DATA);
+ 	hrc_pin_in(PIN_POWER_KEY);
++	IOMGR_REN1 &= ~REN1_PTT2_PULLUP;
+ }
+ 
+ #if CONFIG_GPS
+diff --git a/boards/db25d/calibration_db25d.c b/boards/db25d/calibration_db25d.c
+index ffda45f..6c58c91 100644
+--- a/boards/db25d/calibration_db25d.c
++++ b/boards/db25d/calibration_db25d.c
+@@ -220,3 +220,21 @@ uint8_t db25d_cal_squelch_db(uint32_t hz, uint8_t level)
+ 	}
+ 	return at(hz, OFF_SQUELCH)[1 + 18u * seg + 2u * (level - 1u)];
+ }
++
++bool db25d_cal_squelch_open_dbm(uint32_t hz, bool fd6818, int16_t open_dbm[RADIO_SQUELCH_MAX])
++{
++	if (!valid) {
++		return false;
++	}
++	for (uint8_t n = 1; n <= RADIO_SQUELCH_MAX; n++) {
++		uint8_t v = db25d_cal_squelch_db(hz, n);
++		if (v == 0 || v == 0xFFu) {
++			return false;	// an empty entry
++		}
++		// The FD6818's register takes 2 x (169 - v), the BK4819's 2 x (160 - v): it opens 9 dB higher. The FD6818's
++		// register stops at 255, -33 dBm
++		int16_t dbm = (int16_t)((fd6818 ? 9 : 0) - (int16_t)v);
++		open_dbm[n - 1] = fd6818 && dbm > -33 ? -33 : dbm;
++	}
++	return radio_sql_rssi_levels(open_dbm);
++}
+diff --git a/boards/db25d/db25d.h b/boards/db25d/db25d.h
+index fd64387..f0621d8 100644
+--- a/boards/db25d/db25d.h
++++ b/boards/db25d/db25d.h
+@@ -4,6 +4,8 @@
+ #ifndef DB25D_H
+ #define DB25D_H
+ 
++#include "radio/sql_rssi.h"
++
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include "board.h"
+@@ -80,6 +82,9 @@ bool db25d_cal_tx_plan(uint32_t hz, bool high, uint8_t drive_pct, db25d_tx_plan_
+ uint16_t db25d_apc_level(uint16_t target, uint16_t step);
+ // Squelch open threshold for level 0..9, in dB below 0 dBm at the main chip (bk4819_squelch_rssi(-v, 2))
+ uint8_t db25d_cal_squelch_db(uint32_t hz, uint8_t level);
++// The open threshold in dBm at the main chip for levels 1..9, as radio_sql_rssi_levels takes them. False without a page
++// or with entries that aren't thresholds
++bool db25d_cal_squelch_open_dbm(uint32_t hz, bool fd6818, int16_t open_dbm[RADIO_SQUELCH_MAX]);
+ 
+ // --- DMR burst timing (hardware-db25d.md 4.5; the arithmetic is platform/hrc7000/dmr_rfburst_timing.h) ---
+ // The PA's point (pa_us, the key-up rule's) comes after the TX on sequence: the main chip's tune and the LO off end
+@@ -139,7 +144,7 @@ uint8_t db25d_mic_lines(uint16_t *a9_changes, uint16_t *c11_changes);
+ void db25d_mic_lines_reset(void);
+ uint32_t db25d_input_ptt_ignored(void);	// key scans with PTA9 low that the shared-line gate took for serial data
+ bool db25d_radio_transmitting(void);	// the radio is keyed (the shared PTT line's gate)
+-bool db25d_input_mic_armed(void);	// PTC11 has read high since power-on: a mic is in the front jack (3.3)
++uint8_t db25d_input_ptt_armed(void);	// bit 0: PTA9, bit 1: PTC11 has idled high since power-on, so a low on it is a press (3.3)
+ // The hand mic's key held now (its key number, 0xFF for none; mic_db25d.c)
+ uint8_t db25d_mic_key(void);
+ // The hand mic's frames as the host UART receives them (miccap_db25d.c, CONFIG_DIAG builds)
+diff --git a/boards/db25d/diag_db25d.c b/boards/db25d/diag_db25d.c
+index 4e2a9e7..32154b8 100644
+--- a/boards/db25d/diag_db25d.c
++++ b/boards/db25d/diag_db25d.c
+@@ -143,17 +143,21 @@ bool db25d_diag_line(uint8_t i, char *buf, uint8_t len)
+ 		// The mic connector's lines: level and changes seen by the key scan (PTA9 is also the PC link's RXD)
+ 		uint16_t a9, c11;
+ 		uint8_t lv = db25d_mic_lines(&a9, &c11);
+-		put(&o, "mic a9 ");
++		// The arm bits first: the counters grow, and a line past 32 characters is cut off on the screen
++		uint8_t armed = db25d_input_ptt_armed();	// a low counts as PTT: a9/c11 (hardware-db25d.md 3.3)
++		put(&o, "mic ");
++		put_u(&o, armed & 1u);
++		put_u(&o, (armed >> 1) & 1u);
++		put(&o, " a ");
+ 		put_u(&o, lv & 1u);
+ 		put(&o, "/");
+ 		put_u(&o, a9);
+-		put(&o, " c11 ");
++		put(&o, " c ");
+ 		put_u(&o, (lv >> 1) & 1u);
+ 		put(&o, "/");
+ 		put_u(&o, c11);
+ 		put(&o, " ign ");
+ 		put_u(&o, db25d_input_ptt_ignored());
+-		put(&o, db25d_input_mic_armed() ? " mic" : " nomic");
+ 		break;
+ 	}
+ 	case 10: {
+diff --git a/boards/db25d/input_db25d.c b/boards/db25d/input_db25d.c
+index ce9f028..6c786e0 100644
+--- a/boards/db25d/input_db25d.c
++++ b/boards/db25d/input_db25d.c
+@@ -9,7 +9,8 @@
+ // and the line then has to read low on three scans in a row (INF: the pad level is assumed readable while the pin is
+ // the UART's). The hand mic's PTT is PTC11, low while held (found on the radio), as the stock firmware reads it.
+ // With no mic in the front jack PTC11 rests low from power-on, so it counts only once it has read high, a mic
+-// plugged in (drivers/input/plugptt, 3.3).
++// plugged in (drivers/input/plugptt, 3.3). The serial gate arms PTA9 the same way: a line held low from power-on (by a
++// mic or cable, or after reading high while it settled) never keys. A press is a fall from an idle high.
+ #include "db25d.h"
+ #include "config.h"
+ #include "pins.h"
+@@ -155,9 +156,9 @@ uint32_t db25d_input_ptt_ignored(void)
+ 	return ptt_gate.ignored;
+ }
+ 
+-bool db25d_input_mic_armed(void)
++uint8_t db25d_input_ptt_armed(void)
+ {
+-	return mic_ptt.armed;
++	return (uint8_t)((ptt_gate.arm.armed ? 1u : 0u) | (mic_ptt.armed ? 2u : 0u));
+ }
+ 
+ void db25d_mic_lines_reset(void)
+diff --git a/boards/db25d/radio_db25d.c b/boards/db25d/radio_db25d.c
+index a034b67..35fdad0 100644
+--- a/boards/db25d/radio_db25d.c
++++ b/boards/db25d/radio_db25d.c
+@@ -26,6 +26,7 @@
+ #include "platform.h"
+ #include "hal_time.h"
+ #include "rfchip_db25d.h"
++#include "rf/fd6818/fd6818.h"
+ #include "rf/bk4819/bk4819.h"
+ #include "modem/hrc7000/hrc7000.h"
+ 
+@@ -676,6 +677,39 @@ static bool tx_tone_key(bool down)
+ 	return true;
+ }
+ 
++// The squelch's reading (radio/sql_rssi.h): the signal strength against the calibration page's thresholds, and on an
++// FD6818 its noise and glitch limits too. Without usable thresholds, the chip's noise reading as before. The thresholds
++// change only with the frequency: read from the page once per tune
++static uint32_t sql_hz;
++static bool sql_known, sql_ok;
++static int16_t sql_open[RADIO_SQUELCH_MAX];
++
++static uint8_t sql_noise(int16_t rssi_dbm)
++{
++	bool fd = db25d_main_is_fd6818();
++	if (!sql_known || sql_hz != rx_hz) {
++		sql_hz = rx_hz;
++		sql_known = true;
++		sql_ok = db25d_cal_squelch_open_dbm(rx_hz, fd, sql_open);
++	}
++	if (!sql_ok) {
++		return (uint8_t)(last_noise_raw & 0x7Fu);
++	}
++	uint8_t n = radio_sql_rssi_noise(sql_open, rssi_dbm);
++	if (n >= RADIO_SQL_NO_CARRIER) {
++		return n;
++	}
++	// Signal strength alone opens on what an antenna picks up on an empty channel: the chip's noise and glitch
++	// verdict has to say carrier too (hardware-db25d.md, squelch). The BK4819's own squelch makes that verdict, its
++	// RSSI threshold (0x78) left at the reset value far below the page's
++	// FM only: in DMR the noise reading doesn't follow the signal (gotchas 17.3), and the hotspot's listen-before-talk
++	// reads this squelch
++	bool carrier = mode != RADIO_MODE_FM
++		       || (fd ? fd6818_sql_carrier(last_noise_raw, db25d_main_glitch(), last_rssi_raw, rx_bw == RADIO_BW_25K)
++			      : (last_css_raw & BK4819_CSS_SQ_LINK) != 0u);
++	return carrier ? n : RADIO_SQL_NO_CARRIER;	// no carrier: over every level's close line, level 1's too
++}
++
+ static void status(radio_status_t *st)
+ {
+ 	if (!supported) {
+@@ -697,7 +731,7 @@ static void status(radio_status_t *st)
+ 	// At the main chip's input: the front end's gain isn't taken out yet (needs the calibration page). Both chip
+ 	// kinds read RSSI as half dB with a 160 dB offset
+ 	st->rssi_dbm = bk4819_rssi_dbm(last_rssi_raw);
+-	st->noise = (uint8_t)(last_noise_raw & 0x7Fu);
++	st->noise = sql_noise(st->rssi_dbm);
+ 	st->carrier = false;
+ 	st->tone_ok = db25d_main_tone_heard(last_css_raw, rx_tone.type);
+ }
+diff --git a/boards/db25d/rfchip_db25d.c b/boards/db25d/rfchip_db25d.c
+index e500e57..97a4128 100644
+--- a/boards/db25d/rfchip_db25d.c
++++ b/boards/db25d/rfchip_db25d.c
+@@ -9,6 +9,7 @@
+ #include "hal_time.h"
+ #include "rf/rfbus/rfbus.h"
+ #include "rf/bk4819/bk4819.h"
++#include "rf/fd6818/fd6818.h"
+ #include "rf/fd6818/fd6818sh.h"
+ #include "rf/at1141/at1141.h"
+ #include "rf/superhet/superhet.h"
+@@ -139,6 +140,7 @@ bool db25d_rf_init(void)
+ 	case CHIP_AT1141:
+ 		at1141_attach(&at_lo, &bus_lo.bus);
+ 		at1141_init(&at_lo);
++		at1141_level(&at_lo, 0);	// 0x26 = 0x7F40 on this radio's LO, not the driver's level 2 (hardware-db25d.md 4.8)
+ 		at1141_disable(&at_lo);
+ 		sh_lo = (superhet_lo_t){ &at1141_superhet_lo, &at_lo };
+ 		break;
+@@ -238,6 +240,36 @@ void db25d_main_status(uint16_t *r67, uint16_t *r65, uint16_t *r0c)
+ 	*r0c = rfbus_read(&bus_main.bus, BK4819_REG_CSS_STATUS);
+ }
+ 
++bool db25d_main_is_fd6818(void)
++{
++	return main_chip == CHIP_FD6818 || main_chip == CHIP_7813;
++}
++
++// Page 0 only: an FD6818-family page select and the access would be two frames, and the radio task's frames could
++// fall between them. Each frame is atomic (rfbus.h), so a single read or write is safe next to the radio task. Straight
++// on the bus: no driver follows a write, and its next set-up overwrites it
++bool db25d_chip_reg(uint8_t chip, uint8_t page, uint8_t reg, uint32_t *val, bool write)
++{
++	chip_t k = chip == 0 ? main_chip : chip == 1 ? lo_chip : CHIP_NONE;
++	if (k == CHIP_NONE || page != 0 || reg > 0x7Fu || (write && *val > 0xFFFFu)) {
++		return false;	// CHIP_NONE also before db25d_rf_init identified the chips
++	}
++	if (write && reg == REG_PAGE && (k == CHIP_FD6818 || k == CHIP_7813)) {
++		return false;	// a page select would leave the radio task's page 0 accesses on another page
++	}
++	rfbus_t *bus = chip == 0 ? &bus_main.bus : &bus_lo.bus;
++	if (write) {
++		rfbus_write(bus, reg, (uint16_t)*val);
++	}
++	*val = rfbus_read(bus, reg);
++	return true;
++}
++
++uint16_t db25d_main_glitch(void)
++{
++	return rfbus_read(&bus_main.bus, FD6818_REG_GLITCH);
++}
++
+ void db25d_main_tx_prepare(uint8_t type, uint16_t value, uint32_t hz, radio_bw_t bw)
+ {
+ 	(void)bw;	// neither chip's deviation is switched by bandwidth: the FD6818's goes by band and sub-audio
+diff --git a/boards/db25d/rfchip_db25d.h b/boards/db25d/rfchip_db25d.h
+index 250a64a..61ff81a 100644
+--- a/boards/db25d/rfchip_db25d.h
++++ b/boards/db25d/rfchip_db25d.h
+@@ -39,6 +39,10 @@ void db25d_main_af(db25d_af_t af);
+ void db25d_main_af_gain(uint8_t gain);	// 0..15
+ // Status registers: RSSI (0x67), noise (0x65), sub-audio flags (0x0C)
+ void db25d_main_status(uint16_t *r67, uint16_t *r65, uint16_t *r0c);
++bool db25d_main_is_fd6818(void);		// an FD6818 or 0x7813 main chip (the D4x and D6x batches)
++// The debug link's CHIP_REG (board.chip_reg, hardware-db25d.md 4.2): chip 0 the main transceiver, chip 1 the LO
++bool db25d_chip_reg(uint8_t chip, uint8_t page, uint8_t reg, uint32_t *val, bool write);
++uint16_t db25d_main_glitch(void);		// FD6818 register 0x6A (fd6818_sql_carrier)
+ 
+ // FM transmit: words written while still receiving, then the tune into TX, the end back to RX on the TX frequency
+ void db25d_main_tx_prepare(uint8_t type, uint16_t value, uint32_t hz, radio_bw_t bw);
+diff --git a/boards/db25d/tests/host.mk b/boards/db25d/tests/host.mk
+index 3197d7b..131d3cb 100644
+--- a/boards/db25d/tests/host.mk
++++ b/boards/db25d/tests/host.mk
+@@ -6,7 +6,7 @@ HERE := $(dir $(lastword $(MAKEFILE_LIST)))
+ 
+ # The factory calibration page (hardware-db25d.md 6)
+ TESTS   += db25dCalTest
+-db25dCalTest: $(HERE)db25dCalTest.c $(HERE)../calibration_db25d.c $(HERE)../db25d.h $(CORE)/radio/cal_curve.h \
++db25dCalTest: $(HERE)db25dCalTest.c $(HERE)../calibration_db25d.c $(CORE)/radio/sql_rssi.c $(HERE)../db25d.h $(CORE)/radio/cal_curve.h \
+ 		$(ROOT)/platform/hrc7000/dmr_rfburst_timing.h
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -I$(ROOT)/platform/hrc7000 -I$(dir $<).. -Wshadow -o $@ $(filter %.c,$^)
+ 
+diff --git a/boards/dm1801pro/board.mk b/boards/dm1801pro/board.mk
+index 8af5d2f..a07a1ce 100644
+--- a/boards/dm1801pro/board.mk
++++ b/boards/dm1801pro/board.mk
+@@ -9,7 +9,7 @@ APP_BASE   := 0x0300C000
+ # (docs/spec/hardware-dm1801pro.md 6.1)
+ MCU_DEFS   := -DCODEPLUG_OPENFW_EEPROM_BASE=0x700000u -DCODEPLUG_OPENFW_FLASH_BASE=0x720000u
+ BOARD_DIRS := boards/dm1801pro drivers/rf/rfbus drivers/rf/fd6818 drivers/rf/subaudio drivers/modem/hrc7000 drivers/display/st7567 drivers/flash/spi_nor \
+-	drivers/input/keymatrix drivers/input/sharedptt drivers/cal/baofeng \
++	drivers/input/keymatrix drivers/input/sharedptt drivers/input/plugptt drivers/cal/baofeng \
+ 	drivers/bcast/rda5807m drivers/bus/i2c_gpio drivers/sensor/lis3dh
+ # The 128x64 panel is 1 bit per pixel (display_dm1801pro.c): 1 KB of frame buffer and 64 rows, not the 40 KB / 160 row
+ # default
+diff --git a/boards/dm32/board.mk b/boards/dm32/board.mk
+index b0df83f..b08db82 100644
+--- a/boards/dm32/board.mk
++++ b/boards/dm32/board.mk
+@@ -8,7 +8,7 @@ APP_BASE   := 0x0300C000
+ # (docs/spec/open-firmware-cps.md 7.4, hardware-dm32.md 10.1)
+ MCU_DEFS   := -DCODEPLUG_OPENFW_EEPROM_BASE=0x700000u -DCODEPLUG_OPENFW_FLASH_BASE=0x720000u
+ BOARD_DIRS := boards/dm32 drivers/rf/rfbus drivers/rf/fd6818 drivers/rf/subaudio drivers/modem/hrc7000 drivers/display/st7789 drivers/flash/spi_nor \
+-	drivers/input/keymatrix drivers/input/quadrature drivers/input/sharedptt drivers/cal/baofeng \
++	drivers/input/keymatrix drivers/input/quadrature drivers/input/sharedptt drivers/input/plugptt drivers/cal/baofeng \
+ 	drivers/bcast/rda5807m drivers/bus/i2c_gpio
+ # The 240x320 panel at full resolution in 16 colors (display_dm32.c): the frame buffer is 37.5 KB (2.5 KB under the
+ # 40 KB default) and has 320 rows
+diff --git a/boards/rt10/board.mk b/boards/rt10/board.mk
+index dc5698f..451e170 100644
+--- a/boards/rt10/board.mk
++++ b/boards/rt10/board.mk
+@@ -10,7 +10,7 @@ APP_BASE   := 0x0300C000
+ MCU_DEFS   := -DHRC_XIP_FLASH_SIZE=0x200000u
+ # Where the flash map (board.c) puts the flash image: built in for the DMR ID database's areas
+ MCU_DEFS   += -DCODEPLUG_OPENFW_EEPROM_BASE=0x110000u -DCODEPLUG_OPENFW_FLASH_BASE=0x130000u
+-BOARD_DIRS := boards/rt10 drivers/rf/rfbus drivers/rf/fd6818 drivers/modem/hrc7000 drivers/rf/subaudio drivers/bus/i2c_gpio drivers/flash/spi_nor drivers/input/sharedptt drivers/input/chswitch
++BOARD_DIRS := boards/rt10 drivers/rf/rfbus drivers/rf/fd6818 drivers/modem/hrc7000 drivers/rf/subaudio drivers/bus/i2c_gpio drivers/flash/spi_nor drivers/input/sharedptt drivers/input/plugptt drivers/input/chswitch
+ # No display: the core still draws into a 128x64 1 bpp frame buffer (display_rt10.c), read only by the debug link
+ MCU_DEFS   += -DGFX_FB_BYTES=1024u -DGFX_MAX_ROWS=64u
+ # PTT shares UART0's RX line, and the radio sending while the host still sends latched that line low until a power
+diff --git a/core/radio/sql_rssi.c b/core/radio/sql_rssi.c
+new file mode 100644
+index 0000000..d3780e5
+--- /dev/null
++++ b/core/radio/sql_rssi.c
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// A squelch reading from signal strength (sql_rssi.h)
++#include "radio/sql_rssi.h"
++
++static uint8_t clamp_u8(int32_t v)
++{
++	return v < 0 ? 0u : v > 254 ? 254u : (uint8_t)v;
++}
++
++bool radio_sql_rssi_levels(int16_t open_dbm[RADIO_SQUELCH_MAX])
++{
++	int16_t read = open_dbm[0];
++	for (int n = 1; n < RADIO_SQUELCH_MAX; n++) {
++		if (open_dbm[n] < read) {
++			return false;
++		}
++		read = open_dbm[n];
++		if (open_dbm[n] <= open_dbm[n - 1]) {
++			open_dbm[n] = (int16_t)(open_dbm[n - 1] + 1);
++		}
++	}
++	return true;
++}
++
++uint8_t radio_sql_rssi_noise(const int16_t open_dbm[RADIO_SQUELCH_MAX], int16_t rssi_dbm)
++{
++	if (rssi_dbm < open_dbm[0]) {
++		return clamp_u8(RADIO_SQL_OPEN_L1 + (open_dbm[0] - rssi_dbm));
++	}
++	for (int n = 1; n < RADIO_SQUELCH_MAX; n++) {
++		if (rssi_dbm < open_dbm[n]) {
++			// Between level n's threshold and level n + 1's: under level n's line, at or over level n + 1's
++			int32_t line = RADIO_SQL_OPEN_L1 - (n - 1) * RADIO_SQL_DB_PER_STEP;
++			int32_t span = open_dbm[n] - open_dbm[n - 1];
++			int32_t frac = span > 0 ? (rssi_dbm - open_dbm[n - 1]) * (RADIO_SQL_DB_PER_STEP - 1) / span : 0;
++			return clamp_u8(line - 1 - frac);
++		}
++	}
++	int32_t line9 = RADIO_SQL_OPEN_L1 - (RADIO_SQUELCH_MAX - 1) * RADIO_SQL_DB_PER_STEP;
++	return clamp_u8(line9 - 1 - (rssi_dbm - open_dbm[RADIO_SQUELCH_MAX - 1]));
++}
+diff --git a/core/radio/sql_rssi.h b/core/radio/sql_rssi.h
+new file mode 100644
+index 0000000..170625e
+--- /dev/null
++++ b/core/radio/sql_rssi.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// A squelch reading from signal strength, for a radio whose calibration holds an open threshold in dBm for each squelch
++// level (the core's levels: radio_sm.h).
++//
++// Some receive chips sit behind a narrow IF filter, so their own noise reading stays low with no signal and doesn't
++// tell an empty channel from a carrier on the core's scale: the squelch stays open. Such a board reports, as
++// radio_status_t.noise, the signal strength turned onto the core's scale so that the reading crosses each level's line
++// (radio_sm_squelch_open_below) exactly at that level's threshold: the core's one squelch opens where the calibration
++// says.
++//
++// The core closes a level RADIO_SQL_HYST_DB over its line, which is the next lower level's line: a level closes where
++// the one below opens, so its hysteresis is the calibration's step between the two (radio_sql_rssi_levels keeps that
++// at 1 dB or more). Level 1 closes 3 dB under its threshold.
++#ifndef RADIO_SQL_RSSI_H
++#define RADIO_SQL_RSSI_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "radio/radio_sm.h"
++
++// No carrier (a chip's own carrier test failed): over every level's close line, level 1's too
++#define RADIO_SQL_NO_CARRIER	(RADIO_SQL_OPEN_L1 + RADIO_SQL_HYST_DB)
++
++// The open thresholds of levels 1..9 (index 0..8) as read: false if a tighter level opens on less signal (not
++// thresholds). Equal neighbors are moved 1 dB apart, so every level closes under its open point
++bool radio_sql_rssi_levels(int16_t open_dbm[RADIO_SQUELCH_MAX]);
++
++// The reading for rssi_dbm against thresholds radio_sql_rssi_levels accepted: under level n's line exactly when
++// rssi_dbm >= open_dbm[n - 1]. Under level 1's threshold it rises a unit per dB, over level 9's it falls a unit per dB
++uint8_t radio_sql_rssi_noise(const int16_t open_dbm[RADIO_SQUELCH_MAX], int16_t rssi_dbm);
++
++#endif
+diff --git a/docs/dev/adding-a-radio.md b/docs/dev/adding-a-radio.md
+index e3d28c3..fa2c449 100644
+--- a/docs/dev/adding-a-radio.md
++++ b/docs/dev/adding-a-radio.md
+@@ -130,8 +130,9 @@ one without a label.
+    data: send back-to-back 0x00 bytes and watch the raw PTT pin. If it goes low, gate PTT on UART traffic
+    (`drivers/input/sharedptt`, [gotchas.md](../spec/gotchas.md) 16.2) before anything transmits. Then run
+    `tests/hil/test_ptt_host_traffic.py`: host polling must make no PTT press.
+-   If PTT also comes through a mic jack, power on with the jack empty and watch the raw pin. If it reads low, count it
+-   only once it has read high (`drivers/input/plugptt`, [gotchas.md](../spec/gotchas.md) 16.3).
++   If PTT comes through a mic jack or the cable, power on with the jack empty, then with a mic in, then with the
++   cable in, and watch the raw pins. Count each line only once the line has idled high (`drivers/input/plugptt`,
++   [gotchas.md](../spec/gotchas.md) 16.3).
+ 4. Flash, settings and calibration reads. Check the foreign-region guard on a radio that still runs the vendor firmware
+    ([settings-store.md](../spec/settings-store.md) 5).
+ 5. RF chip: FM receive, then FM transmit into a dummy load.
+diff --git a/docs/i18n/zh/user/23-radios.md b/docs/i18n/zh/user/23-radios.md
+index 90ee0dd..fc2a9cc 100644
+--- a/docs/i18n/zh/user/23-radios.md
++++ b/docs/i18n/zh/user/23-radios.md
+@@ -430,7 +430,7 @@ Anytone AT-D578UV 是双接收机场景的目标机型：其硬件有两颗接
+ | 前面板旋钮 | 信道旋钮，在列表中为 **上** / **下** |
+ | 电源键 | 短按开机。按住 2 秒关机。按住 P1 的同时按下它可进入引导程序（红色 LED 点亮，屏幕保持空白） |
+ 
+-只有当电台在前面板插孔中检测到手咪后，手咪的 PTT 才起作用。电台可以在没有手咪的情况下运行且不发射，之后插入的手咪从那时起可用。电台开机时拔下手咪会被读作按住 PTT：电台会一直发射到[发射超时](08-fm.md#transmit-timeout)，若发射超时为关，则直到关机。拔下手咪前请先关闭电台。
++无论手咪在电台开机之前还是之后插入，手咪的 PTT 都能使用。开机时按住的 PTT 不会发射：松开 PTT，然后再按一次。插入或拔下手咪前请先关闭电台，因为插头的触点在插入或拔出时可能使电台发射。
+ 
+ ### DB25-D PRO 功率与供电
+ 
+diff --git a/docs/spec/gotchas.md b/docs/spec/gotchas.md
+index bb46fd2..e7e2513 100644
+--- a/docs/spec/gotchas.md
++++ b/docs/spec/gotchas.md
+@@ -817,12 +817,18 @@ since a grounded line receives nothing. RF that holds a released line steadily l
+ as held, and the transmit time-out ends it.
+ 
+ **16.3 PTT on an empty mic jack.**
+-Symptom: a radio powered on without its hand mic transmitted at once (RadioFoundry, issue #230). Cause: the mic's PTT
+-line has no pull-up the firmware can set, and with nothing in the jack it reads low from power-on, which is a press.
+-Rule: on a PTT line that comes through a connector, count a low as a press only once the line has read high since
+-start-up, something plugged in (`drivers/input/plugptt`). Pulling the plug while armed still reads as a held press;
+-the transmit timeout ends it, and with TX timeout Off nothing does until power-off. Radios: one confirmed. Check every
+-radio with a mic jack: power on with the jack empty and watch the raw PTT pin (adding-a-radio.md, bring-up order).
++Symptom: a radio powered on without its hand mic transmitted at once (RadioFoundry, issue #230). Cause: the PTT pin's
++pad pull-up was left off, so with nothing in the jack the line floated and read low from power-on, which is a press. A
++floating line also picks up levels from a cable, and a mic without its own pull-up never reads high, so its PTT never
++keys. Rule: turn on the pad pull-up of every PTT input that comes through a connector, in the board's pin set-up.
++Where a board can't, or as a second guard, count a low as a press only once the line has idled high for 100 ms
++(`drivers/input/plugptt`, which `drivers/input/sharedptt` uses for a line shared with the cable's serial data). Highs
++read while the lines settle at start-up don't count: radios that counted them still keyed at power-on with a mic or a
++cable in (issue #716), since a line that reads high on the first scans and then falls to rest low reads as a press
++held from power-on. A press is a fall from idle high, the edge a pin interrupt sees, never a level found at start-up.
++Without a pull-up, pulling the plug while armed reads as a held press, which only the transmit timeout ends. Radios:
++one confirmed. Check every radio with a mic jack: power on with the jack empty and watch the raw PTT pin
++(adding-a-radio.md, bring-up order).
+ 
+ **16.4 Encoder interrupt lost for good.**
+ Symptom: the encoder stopped after a while; every key still worked (RadioFoundry, 2026-10-30). Cause: not found. The
+@@ -837,17 +843,21 @@ boards with an interrupt-driven encoder; one confirmed.
+ Symptom: on a radio whose PTT shares the host's RX line (16.2), PPP died soon after LCP opened and never came back:
+ the radio sent and received nothing, the line read low with the cable unplugged, and only a power cycle cleared it.
+ The radio kept running (keys, LEDs, its tasks). Cause: electrical, most likely a latch-up at the pad. When the radio
+-starts sending while the host is still sending, the line is clamped low: driving the PTT pin high from the SoC
+-didn't lift it, and a full SoC reset by the watchdog didn't release it. PPP isn't needed: debug link requests sent
+-back to back, without waiting for the answers, did it within 15 ms. Request and answer in turn (the debug link, CPS)
+-never did. Rule: on such a radio a host port write waits until the line has been quiet for a few milliseconds
++starts sending while the host is still sending, the line is clamped low: driving the PTT pin high from the SoC didn't
++lift it, and a full SoC reset by the watchdog didn't release it. PPP isn't needed: debug link requests sent back to
++back, without waiting for the answers, did it within 15 ms. Request and answer in turn (the debug link, CPS) never
++did. Rule: on such a radio a host port write waits until the line has been quiet for a few milliseconds
+ (`HRC_HOST_TX_IDLE_MS`, `platform/hrc7000/uart_idle.h`), and PPP, whose host sends at any time, stays off. The wait
+-can't stop a host that starts sending during the radio's answer; MMDVM and KISS hosts do that too, unchecked. A latched
+-line reads as a held PTT, and a chip reset would start a new press, so a press on the shared line needs the pin to have
+-read high since start-up and since the last good byte, and not to have gone low within 20 ms of the radio's own serial
+-send (`drivers/input/sharedptt`). The start-up key guard can't catch it: the first scan reports nothing during the
+-20 ms hold. A line that stays low that way for 2 s flashes the LEDs red and green fast until a power cycle. Don't
+-reproduce it more than needed: a latch-up draws current. Radios: one confirmed.
++can't stop a host that starts sending during the radio's answer; MMDVM and KISS hosts do that too, unchecked. A
++latched line reads as a held PTT, and a chip reset would start a new press, so a press on the shared line needs the
++pin to have idled high since start-up (16.3), read high since the last exchange (a good byte and a send of the radio's
++own, both after the last high read), and not to have gone low within 20 ms of the radio's own serial send
++(`drivers/input/sharedptt`). A good byte alone is no latch: a key's bounce as the contact closes can frame one, and so
++can a hand mic as its key goes down. A first version took any good byte since the last high read for a latch, and on
++radios in the field a mic's PTT then never keyed: nothing for 2 s, then the stuck LEDs. The start-up key guard can't
++catch it: the first scan reports nothing during the 20 ms hold. A line that stays low that way for 2 s flashes the
++LEDs red and green fast until a power cycle. Don't reproduce it more than needed: a latch-up draws current. Radios:
++one confirmed.
+ 
+ **16.6 A programming cable whose adapter stopped sending.**
+ Symptom: through one K-type PL2303 cable on macOS a radio never took the boot ROM load and answered no debug link
+diff --git a/docs/spec/hardware-db25d.md b/docs/spec/hardware-db25d.md
+index 80a2333..7fc8ff7 100644
+--- a/docs/spec/hardware-db25d.md
++++ b/docs/spec/hardware-db25d.md
+@@ -99,6 +99,8 @@ To TX: RX paths off, 50 us, tune, the page's TX-on delay, PA select of the band
+ reverse) with PTA23 low, 200 us, the band's TX supply, then the PA ramp up (4.4). To RX: the main chip to its RX state, the page's TX-off delay, the ramp down, both supplies and both PA selects low, PTA23 high, 300 us, the retune, the RX path of
+ the band, the band flags (4.3, register 0x33), 200 us.
+ 
++The switch and supply pins are GPIOs: IO_DIPLEX1 bits 9–18 (PTA23–PTA27; bits 11 and 12 are the speaker enables, 3.3), 23–24 (PTA30) and 27–29 (PTB2–PTB4), IO_DIPLEX2 bits 22–23 (PTC18, PTC19). These are the reset values; RadioFoundry sets them in `io_init`, since a loader that left a pad on its peripheral would leave the RX or TX path dead.
++
+ Transmitter safe state (`board_rf_safe`, [crash-log.md](crash-log.md) 8), at every fault, reset and stub entry and first
+ in `main()`: TX supplies PTA27 and PTB2 low, PA selects PTA26 and PTB3 low, DAC B 0 and powered down, PTA23 high; on
+ the fault and reset paths also the modem's FM_PTT and LAYER2_TXRX_CTRL 0. The first stage (`boot/db25d`) drives the
+@@ -112,8 +114,8 @@ the radio stopped before the display was lit, until a power cycle; that fault is
+ |---|---|
+ | PTB18, PTB20, PTB21, PTB22, PTB23 (50, 52-55) | Key matrix drive lines, idle high, driven low one at a time |
+ | PTB9, PTB10, PTB11 (41-43) | Key matrix sense lines, low = closed. PTB9 and PTB10 also carry one key each wired straight to ground (low with every drive line high) |
+-| PTA9 (9) | Also read as a GPIO by the key code: the mic connector's line that carries PTT and the radio's RXD. RadioFoundry counts a low PTA9 as PTT only 50 ms or more after the last good UART byte and held low that way for 20 ms (`drivers/input/sharedptt`, [gotchas](gotchas.md) 16.2), then on three scans in a row; the diagnostics line `mic` ends with `ign N`, the low scans ignored. The three-scan filter alone let debug link polling key the radio; with the gate, 30 s of polling gave `ign 5` and no PTT press (2026-10-19, measured) |
+-| PTC11 (75) | Hand mic PTT: high at idle, low while held. With no mic in the front jack it reads low from power-on and never changes (0 edges in 25 s, cable in or out), which keyed the radio at every start without a mic (issue #230). RadioFoundry counts a low PTC11 as PTT only once the line has read high for 100 ms since power-on, a mic plugged in (`drivers/input/plugptt`); the diagnostics line `mic` ends with `mic` once armed, `nomic` before. Plugging the mic in later arms it then. Pulling the mic out while armed reads as a held PTT, which the transmit timeout ends (with TX timeout Off, nothing ends it until power-off). On the radio (2026-10-27): no mic at power-on, no key-up (`nomic`); mic plugged in, `mic`, PTT keys and releases. The mic's digit and P keys change neither PTA9 nor PTC11 at a 10 ms scan; how they reach the radio is open (measured) |
++| PTA9 (9) | Also read as a GPIO by the key code: the mic connector's line that carries PTT and the radio's RXD. RadioFoundry counts a low PTA9 as PTT only 50 ms or more after the last good UART byte and held low that way for 20 ms (`drivers/input/sharedptt`, [gotchas](gotchas.md) 16.2), then on three scans in a row; the diagnostics line `mic` ends with `ign N`, the low scans ignored. The gate also needs PTA9 to have idled high for 100 ms, after the lines settle in the key scan's first 250 ms, before a low counts, as PTC11 does: a line a mic or cable holds low from power-on never keys (issue #716), and after 2 s shows as a stuck line. Some hand mics pull PTA9 low for PTT. A good byte just before the low (the contact's bounce, or a mic's own byte) is no reason to refuse the press; only a byte and a send of the radio's own since the last high read are ([gotchas](gotchas.md) 16.5). The interrupt edge on this pin gives the same rule, a press is a fall from idle high. The three-scan filter alone let debug link polling key the radio; with the gate, 30 s of polling gave `ign 5` and no PTT press (2026-10-19, measured) |
++| PTC11 (75) | Hand mic PTT: high at idle, low while held. The pad has a pull-up, IOMGR_REN1 bit 9 (the LCD_DB4 pad; 0 = on), and IO_DIPLEX2 bit 15 = 1 selects the GPIO; RadioFoundry sets both in `io_init` (`board.c`). Before the pull-up was on, the line floated: with no mic in the front jack the line read low from power-on and never changed (0 edges in 25 s, cable in or out), which keyed the radio at every start without a mic (issue #230), and a mic without its own pull-up never read high, so its PTT never keyed. With the pull-up the line should read high with an empty jack too (not yet checked on a radio). RadioFoundry counts a low PTC11 as PTT only once the line has read high for 100 ms, after the key scan's first 250 ms (`drivers/input/plugptt`), so a line held low from power-on never keys. Diagnostics line `mic`: `mic AC a L/N c L/N ign N`, where A and C are 1 once PTA9 and PTC11 are armed, L is the line's level and N its edges. On the radio (2026-10-27, before the pull-up): no mic at power-on, no key-up (PTC11 not armed); mic plugged in, armed, PTT keys and releases. The mic's digit and P keys change neither PTA9 nor PTC11 at a 10 ms scan; how they reach the radio is open (measured) |
+ | PTB5 / PTB8 (37 / 40) | Rotary encoder A / B, GPIO B interrupt. The key scan watches it for a lost interrupt and serves the bank itself if one is lost (`platform/hrc7000/gpio_watch.c`, [gotchas.md](gotchas.md) 16.4; state in the debug link view, [debuglink.md](debuglink.md) 3.7) |
+ | PTB12 (44) | Power key sense, low = pressed |
+ | PTB13 (45) | Power latch: set at start-up, cleared to switch off |
+@@ -200,6 +202,10 @@ The firmware reads register 0 of each chip at boot and writes the letters into i
+ | 0x4819 (BK4819) | 'B' | 'B' |
+ | other | soft reset and read again | same |
+ 
++The debug link's CHIP_REG ([debuglink.md 3.24](debuglink.md#324-chip_reg)) reaches the main transceiver as chip 0 and
++the LO as chip 1, page 0, registers 0x00-0x7F: `rfoundry_debug.py reg 0 0x0C` reads the main chip's squelch and
++sub-audio status.
++
+ ### 4.3 BK4819 registers (address: value, in order)
+ 
+ The register meanings are the BK4819's public ones; the values are what the vendor firmware writes.
+@@ -613,6 +619,8 @@ map, [hardware-dm32.md](hardware-dm32.md) 8). Page select 0x7F (1 = page 1).
+ | 0x7813 | 0x3A = 0x00E0, 0x40 = 0x38D0, 0x43 = 0x5009, 0x4D = 0x347D, page 1 0x16 = 0x02FE; a VCO section (below); `38` / `39`; 0x40 = 0; `03` = 0, 0xC1FA | `03` = 0 | `03` = 0, 0xC1FA |
+ | AT1141 | Band split and PLL words (`at1141.h`), 0x30 = 0x4006, 0x4046 | 0x30 = 0x4006 | 0x30 = 0x4006, 0x4046, no wait |
+ 
++The AT1141 LO's output level is 0x26 = 0x7F40 (`at1141_level` 0), set once after its init, not the driver's default level 2 (0x4140).
++
+ The 0x7813's section is the first of 32 44 63 88 126 176 251 353 at or above the LO's integer MHz (else 8); each
+ writes 0x3C, 0x3D, 0x40, 0x1A, 0x2A:
+ 
+@@ -734,8 +742,11 @@ not listed is unused.
+ | SIG_CENTER (modem 0x108) | Written at every receive set-up, FM and DMR (4.6). (c << 24) or (c << 16) or ((m & 0xFF) << 8) or (m & 0xFF), with c = the TX center byte and m below |
+ | RF_MOD_BIAS_CTRL (modem 0x114) | ((m & 0x3FF) << 16) or a. m = round((1.228 + c × 0.422 / 128) × 1023 / 3.3): 381 at c = 0, 512 at c = 128, close to the DM-32's c + 384. a = the interpolated first byte of 0x067 |
+ | BK4819 squelch (reg 0x78) | For level n (1–9), v = low byte of entry n of the segment's 0x0CF table: v is the open threshold in dB below 0 dBm at the main chip. Register = (o << 8) or (o − 4), o = 2 × (160 − v), i.e. open at −v dBm and close 2 dB lower. Level 0 uses v = 136 |
++| FD6818 squelch (reg 0x78) | The same v: o = min(255, 2 × (169 − v)), register = (o << 8) or (o − 5), i.e. open at 9 − v dBm, 9 dB above the BK4819 for the same v. The FD6818 also needs its glitch (reg 0x6A low byte) at most 140 narrow or 120 wide, and its noise (reg 0x65 bits 7:0) at most 82.5 − 0.38 × RSSI (RSSI as reg 0x67 bits 8:0), limited to 41–45 narrow or 39–45 wide |
+ | Untuned radio | No page: the vendor firmware keeps running, values unknown |
+ 
++**Squelch.** The main chip sits behind the IF filter, so its noise reading stays low on an empty channel, and the core's squelch on that reading stayed open on DB25-D radios in the field (issue #975). RadioFoundry reports the squelch's reading (`hal_radio.h` noise) from the signal strength against the page's thresholds instead (`core/radio/sql_rssi.c`): the reading crosses the core's line for level n exactly at level n's open threshold, so the core's one squelch opens where the page says. The core closes a level where the level below opens, so a level's hysteresis is the page's step to the level below (1 dB on the pages seen); level 1 closes 3 dB under its threshold. Equal neighboring entries are moved 1 dB apart. Signal strength alone opens on what an antenna picks up on an empty channel (issue #1176), so in FM the chip's noise and glitch verdict has to say carrier too, or the reading is held over every level's close line. On a BK4819 the verdict is reg 0x0C bit 1, the chip's own squelch with its noise (0x4F) and glitch (0x4E) limits and an RSSI threshold (0x78) left at the reset value, far below every page level. On an FD6818 the limits are the glitch and noise ones above (`fd6818_sql_carrier`). FD6818 thresholds stop at -33 dBm, where the chip's register does; levels capped there are moved 1 dB apart like other equal entries, so the top levels can need up to -25 dBm. Without a page, or with a tighter level that opens on less signal, the chip's noise reading is used as before. Not yet checked on a radio.
++
+ RadioFoundry's use: the reader (`boards/db25d/calibration_db25d.c`) copies the chosen page into RAM at boot and never writes
+ either copy. The program-flash copy is memory-mapped, so it's read directly: it is a plain
+ byte copy from 0x031FE000. The NAND copy is read through the SPI NAND driver (6.5): its 8-byte header first, the
+diff --git a/docs/user/23-radios.md b/docs/user/23-radios.md
+index fbba317..df8fcf5 100644
+--- a/docs/user/23-radios.md
++++ b/docs/user/23-radios.md
+@@ -545,10 +545,9 @@ aren't decoded yet, so there are no number keys.
+ | Front knob | Channel knob, and **Up** / **Down** in lists |
+ | Power key | Press to switch on. Hold 2 s to switch off. Hold P1 while you press it to start the bootloader (the red LED lights and the screen stays blank) |
+ 
+-The microphone's PTT counts once the radio has seen a microphone in the front jack. The radio can run without one and
+-doesn't transmit, and a microphone plugged in later works from then on. Unplugging the microphone while the radio is
+-on reads as a held PTT: the radio transmits until the [transmit timeout](08-fm.md#transmit-timeout), or with TX
+-timeout Off until it is switched off. Switch the radio off before unplugging the microphone.
++The microphone's PTT works with the microphone plugged in before or after the radio is switched on. A PTT held while
++the radio switches on doesn't transmit: release PTT, then press PTT again. Switch the radio off before plugging in or
++unplugging the microphone, since the plug's contacts can key the radio as they slide in or out.
+ 
+ ### DB25-D PRO power and supply
+ 
+diff --git a/drivers/input/plugptt/plug_ptt.c b/drivers/input/plugptt/plug_ptt.c
+index b54a4b6..3be2ec3 100644
+--- a/drivers/input/plugptt/plug_ptt.c
++++ b/drivers/input/plugptt/plug_ptt.c
+@@ -5,9 +5,16 @@
+ 
+ bool plug_ptt_pressed(plug_ptt_t *p, bool pin_low, uint32_t now_ms)
+ {
+-	if (pin_low) {
+-		p->high = false;
+-		return p->armed;
++	if (!p->started) {
++		p->started = true;
++		p->start_ms = now_ms;
++	}
++	if (!p->settled && (uint32_t)(now_ms - p->start_ms) >= PLUG_PTT_SETTLE_MS) {
++		p->settled = true;
++	}
++	if (pin_low || !p->settled) {
++		p->high = false;	// a high while settling doesn't start the arm time
++		return pin_low && p->armed;
+ 	}
+ 	if (!p->high) {
+ 		p->high = true;
+diff --git a/drivers/input/plugptt/plug_ptt.h b/drivers/input/plugptt/plug_ptt.h
+index 42ad6f8..5cd4a96 100644
+--- a/drivers/input/plugptt/plug_ptt.h
++++ b/drivers/input/plugptt/plug_ptt.h
+@@ -2,8 +2,13 @@
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // PTT on a connector that may be empty. A press pulls the line low, but with nothing plugged in the line can rest low
+ // too, and that must not key the radio at power-on. Whatever plugs in holds the line high while idle, so a low counts
+-// as a press only once the line has read high for PLUG_PTT_ARM_MS since start-up. Pulling the plug while armed reads
+-// as a held press: the transmit timeout ends it (nothing does with the timeout off).
++// as a press only once the line has read high for PLUG_PTT_ARM_MS. A line that is low from power-on never keys until
++// it has idled high, so a press is a fall from idle, never a level found at start-up.
++//
++// Reads in the first PLUG_PTT_SETTLE_MS after the first call don't arm it: at start-up a line can read high while the
++// pad, the connector's pull-up and whatever is plugged in come up, then fall to where it rests, which would read as a
++// press held from power-on (docs/spec/gotchas.md 16.3). Pulling the plug while armed reads as a held press: the
++// transmit timeout ends it (nothing does with the timeout off).
+ #ifndef PLUG_PTT_H
+ #define PLUG_PTT_H
+ 
+@@ -11,10 +16,15 @@
+ #include <stdint.h>
+ 
+ // Longer than a glitch on an empty connector's line, short against plugging in and reaching for the PTT
+-#define PLUG_PTT_ARM_MS	100u
++#define PLUG_PTT_ARM_MS		100u
++// Longer than the lines take to settle after the key scan starts, short against reaching for the PTT after power-on
++#define PLUG_PTT_SETTLE_MS	250u
+ 
+ typedef struct {
+-	uint32_t high_ms;	// when the line was first read high; valid while high
++	uint32_t start_ms;	// the first call
++	uint32_t high_ms;	// when the line was first read high after settling; valid while high
++	bool started;
++	bool settled;		// PLUG_PTT_SETTLE_MS have passed since the first call
+ 	bool high;
+ 	bool armed;		// the line has read high for PLUG_PTT_ARM_MS: something is plugged in
+ } plug_ptt_t;
+diff --git a/drivers/input/sharedptt/shared_ptt.c b/drivers/input/sharedptt/shared_ptt.c
+index b6cff0c..5d318c8 100644
+--- a/drivers/input/sharedptt/shared_ptt.c
++++ b/drivers/input/sharedptt/shared_ptt.c
+@@ -5,11 +5,13 @@
+ 
+ bool shared_ptt_pressed(shared_ptt_t *s, bool pin_low, const shared_ptt_line_t *line, uint32_t now_ms)
+ {
++	(void)plug_ptt_pressed(&s->arm, pin_low, now_ms);	// only its arm: the idle high since start-up
+ 	if (!pin_low) {
+ 		s->state = SHARED_PTT_UP;
+-		s->high = true;
+ 		s->high_rx_seen = line->rx_seen;
+ 		s->high_rx_ms = line->rx_ms;
++		s->high_tx_seen = line->tx_seen;
++		s->high_tx_ms = line->tx_ms;
+ 		s->after_send = false;
+ 		s->stuck_timing = false;
+ 		return false;
+@@ -48,7 +50,10 @@ bool shared_ptt_pressed(shared_ptt_t *s, bool pin_low, const shared_ptt_line_t *
+ 		return false;
+ 	}
+ 	if (s->state == SHARED_PTT_UP) {
+-		bool high_since = s->high && (!line->rx_seen || (s->high_rx_seen && s->high_rx_ms == line->rx_ms));
++		// Both directions since the last high read: the clamp's start (shared_ptt.h). A byte alone is the key's bounce
++		bool rx_since = line->rx_seen && !(s->high_rx_seen && s->high_rx_ms == line->rx_ms);
++		bool tx_since = line->tx_seen && !(s->high_tx_seen && s->high_tx_ms == line->tx_ms);
++		bool high_since = s->arm.armed && !(rx_since && tx_since);
+ 		if (!high_since || s->after_send) {
+ 			if (!s->stuck_timing) {
+ 				s->stuck_timing = true;
+diff --git a/drivers/input/sharedptt/shared_ptt.h b/drivers/input/sharedptt/shared_ptt.h
+index 8981228..88ad83c 100644
+--- a/drivers/input/sharedptt/shared_ptt.h
++++ b/drivers/input/sharedptt/shared_ptt.h
+@@ -20,15 +20,25 @@
+ // The line can also latch low: the radio starting to send while the host still sends clamps it until a power cycle, and
+ // a chip reset doesn't release it (docs/spec/gotchas.md 16.5). It reads just like a held key, but it starts differently:
+ // a key goes down on a line that has idled high, a latch at the end of the traffic. So a new press needs the pin to
+-// have read high since start-up and since the last good byte, and not to have gone low right after the radio's own
+-// serial send. A line that stays low that way is stuck (shared_ptt_stuck): no press, until the pin reads high. A key
+-// held from power-on reads the same way, and counts once it has been released.
++// have idled high since start-up and to have read high since the last exchange (a good byte and a send of the radio's
++// own, both after the last high read), and not to have gone low right after the radio's own serial send. A good byte
++// alone doesn't count: a key's bounce as it closes can frame one (a short low pulse is a start bit followed by ones),
++// and a hand mic can send one as its key goes down. Taken for a latch, such a press never keyed the radio and flashed
++// the stuck LEDs 2 s later (hardware-db25d.md 3.3). A line that stays low that way is stuck (shared_ptt_stuck): no
++// press, until the pin reads high. A key held from power-on reads the same way, and counts once it has been released.
++//
++// Idled high since start-up is the arm of drivers/input/plugptt (PLUG_PTT_ARM_MS high, after PLUG_PTT_SETTLE_MS): the
++// line is often on a connector, and with a cable or a mic in it can read high while the pads and what is plugged in
++// come up, then rest low. A press is a fall from idle high, never a level found at start-up (docs/spec/gotchas.md
++// 16.3).
+ #ifndef SHARED_PTT_H
+ #define SHARED_PTT_H
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include "input/plugptt/plug_ptt.h"
++
+ // Longer than the gap between the debug link's requests while a host polls, short against a press
+ #define SHARED_PTT_QUIET_MS	50u
+ // Longer than a host byte (87 us at 115200) plus a late scan's catch-up, short against a press
+@@ -47,22 +57,24 @@ typedef struct {
+ 	uint32_t flagged;	// characters the UART flagged (break, framing, parity, overrun), a running count
+ 	bool keyed;		// the radio is transmitting
+ 	bool tx_seen;		// the radio has sent on the line
+-	uint32_t tx_ms;		// when it last did (same clock)
++	uint32_t tx_ms;		// when it last did (same clock): now while a send is under way
+ } shared_ptt_line_t;
+ 
+ enum { SHARED_PTT_UP, SHARED_PTT_LOW, SHARED_PTT_PRESSED, SHARED_PTT_NOISE };
+ 
+ typedef struct {
++	plug_ptt_t arm;		// armed: the pin has idled high since start-up
+ 	uint32_t ignored;	// scans with the pin low inside the quiet time or while the radio transmitted (diagnostics)
+ 	uint32_t low_ms;	// LOW: when the pin was first read low outside the quiet time; PRESSED: when it was reported
+ 	uint32_t high_rx_ms;	// the line's rx_ms at the last scan that read the pin high
++	uint32_t high_tx_ms;	// the line's tx_ms at the same scan
+ 	uint32_t stuck_ms;	// when the pin was first read low unable to count as a press (stuck_timing)
+ 	uint16_t flagged;	// the line's flagged count (its low half) at the press, moved on while it settles
+ 	uint8_t state;		// UP; LOW (held, not yet SHARED_PTT_HOLD_MS); PRESSED; NOISE (a held press ended by noise:
+ 				// released until the pin reads high)
+ 	uint8_t noise_releases;	// held presses ended by a flagged character, up to 255 (diagnostics)
+-	bool high;		// the pin has read high since start-up
+ 	bool high_rx_seen;	// the line's rx_seen at the last scan that read the pin high
++	bool high_tx_seen;	// the line's tx_seen at the same scan
+ 	bool after_send;	// went low right after the radio's own serial send: no press until it reads high
+ 	bool stuck_timing;	// stuck_ms is running
+ } shared_ptt_t;
+diff --git a/drivers/rf/bk4819/bk4819.h b/drivers/rf/bk4819/bk4819.h
+index 2dd26cf..3c1d5a8 100644
+--- a/drivers/rf/bk4819/bk4819.h
++++ b/drivers/rf/bk4819/bk4819.h
+@@ -39,6 +39,10 @@ typedef struct {
+ #define BK4819_REG_CTCSS_FREQ	0x07	// CTCSS word, or the DCS bit rate
+ #define BK4819_REG_DCS_CODE	0x08	// DCS word: low 12 bits, then the high 12 bits with bit 15 set
+ #define BK4819_REG_CSS_STATUS	0x0C	// b10 CTCSS found, b14 DCS found, b15 inverted DCS found (as the FD6818)
++// 0x0C bit 1: the chip's squelch says a carrier. Open needs RSSI 0x67 at or over 0x78's high byte, the noise 0x65 at
++// or under 0x4F bits 6:0 and the glitch count 0x63 at or under 0x4E bits 7:0; it closes on RSSI under 0x78's low
++// byte, noise over 0x4F bits 14:8 or glitches over 0x4D bits 7:0 (register list)
++#define BK4819_CSS_SQ_LINK	0x0002u
+ #define BK4819_REG_CSS_DETECT	0x52	// b15 sub-audio tail; CTCSS found / lost thresholds (as the FD6818)
+ #define BK4819_REG_ENABLES	0x30
+ #define BK4819_REG_GPIO		0x33	// GPIO outputs: bits 14:8 output disable, bits 6:0 level (bk4819_gpio)
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+index efc0564..8e63f5e 100644
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -329,6 +329,24 @@ void fd6818_set_rx_tone(fd6818_t *dev, fd6818_tone_t type, uint16_t value)
+ 	}
+ }
+ 
++bool fd6818_sql_carrier(uint16_t r65, uint16_t r6a, uint16_t r67, bool wide)
++{
++	if ((r6a & 0xFFu) > (wide ? 120u : 140u)) {
++		return false;
++	}
++	// 82.5 - 0.38 x raw in hundredths, one division: rounding 0.38 x raw first would let a noise 1 over the limit pass
++	int32_t raw = (int32_t)(r67 & 0x1FFu);
++	int32_t limit = (8250 - 38 * raw) / 100;
++	if (limit > 45) {
++		limit = 45;
++	}
++	int32_t floor = wide ? 39 : 41;
++	if (limit < floor) {
++		limit = floor;
++	}
++	return (int32_t)(r65 & 0xFFu) <= limit;
++}
++
+ bool fd6818_tone_found(uint16_t r0c, fd6818_tone_t type)
+ {
+ 	switch (type) {
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+index dcd5f89..26e866d 100644
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -101,6 +101,7 @@ typedef struct {
+ #define FD6818_REG_CSS_THRESH	0x52
+ #define FD6818_REG_NOISE	0x65
+ #define FD6818_REG_RSSI		0x67
++#define FD6818_REG_GLITCH	0x6A	// glitch count, low byte (fd6818_sql_carrier)
+ #define FD6818_REG_TONE1	0x71
+ 
+ // 0x30 states: always through idle between RX and TX (8.3). RX and TX are requests to fd6818_set_state: the variant's
+@@ -165,6 +166,11 @@ static inline uint8_t fd6818_noise_plus(uint16_t r65, uint8_t offset)
+ 	return n > 255u ? 255u : (uint8_t)n;
+ }
+ static inline uint8_t fd6818_noise(uint16_t r65) { return fd6818_noise_plus(r65, FD6818_NOISE_OFFSET); }
++// The chip's own carrier limits for a squelch that opens on signal strength: the glitch count (0x6A low byte) at most
++// 140 on a 12.5 kHz or digital channel, 120 on a 25 kHz one, and the noise (0x65 low byte) at most
++// 82.5 - 0.38 x the RSSI raw value (0x67 bits 8:0), capped at 45 and floored at 41 (narrow) or 39 (wide). False: no
++// carrier, however strong the signal (docs/spec/hardware-db25d.md, squelch)
++bool fd6818_sql_carrier(uint16_t r65, uint16_t r6a, uint16_t r67, bool wide);
+ 
+ // Normalize the two normal FM bands to the core's squelch levels. The no-signal reference maps to 68, above
+ // the level-1 close line. A quieter reading gains two core units for each raw unit below that reference.
+diff --git a/platform/hrc7000/platform.h b/platform/hrc7000/platform.h
+index f7f3730..cd440dc 100644
+--- a/platform/hrc7000/platform.h
++++ b/platform/hrc7000/platform.h
+@@ -372,7 +372,8 @@ uint32_t hrc_host_uart_line_errors(void);	// characters the UART flagged (its FI
+ // When the last byte without a line error arrived (hal_millis()); false if none has yet. A board whose PTT shares the
+ // serial line (drivers/input/sharedptt) reads it to tell host data from a press
+ bool hrc_host_uart_last_rx(uint32_t *ms);
+-// When the radio last sent on the host port (hal_millis()); false if it hasn't. For the same boards: gotchas.md 16.5
++// When the radio last sent on the host port (hal_millis(); now while a write is under way); false if it hasn't. For
++// the same boards: gotchas.md 16.5
+ bool hrc_host_uart_last_tx(uint32_t *ms);
+ // Host port traffic for the diagnostics page: when the host link stops answering, these tell a dead receiver (rx
+ // stops), a stuck transmitter (tx_stalls) and a stuck host link task (waits stops) apart
+diff --git a/platform/hrc7000/uart.c b/platform/hrc7000/uart.c
+index e1c4c41..3ed6722 100644
+--- a/platform/hrc7000/uart.c
++++ b/platform/hrc7000/uart.c
+@@ -73,6 +73,7 @@ static volatile uint32_t rx_good_ms;	// hal_millis() at the last byte with no li
+ static volatile bool rx_good_seen;
+ static volatile uint32_t tx_last_ms;	// hal_millis() at the last write (hrc_host_uart_last_tx)
+ static volatile bool tx_last_seen;
++static volatile bool tx_busy;		// a write is under way: its end is still to come (hrc_host_uart_last_tx)
+ static volatile uint32_t rx_any_ms;	// hal_millis() at the last character, flagged or not (HRC_HOST_TX_IDLE_MS)
+ static volatile bool rx_any_seen;
+ static uint32_t tx_bytes, tx_stalls;	// a stall: the TX FIFO stayed full for TX_SPIN, the rest of the write dropped
+@@ -329,17 +330,23 @@ static size_t wr(const uint8_t *buf, size_t len)
+ 			vTaskDelay(1);
+ 		}
+ 	}
++	// The whole write counts as the radio sending, from its first byte to its last, so a host that sends meanwhile and
++	// then clamps the line is still seen as a clamp after the radio's send (shared_ptt.h)
++	tx_busy = true;
+ 	note_tx();
++	size_t sent = 0;
++	bool done = false;
+ 	if (rtos && tx_irq) {
+-		size_t sent = 0;
+-		if (wr_irq(buf, len, &sent)) {
+-			note_tx();
+-			return sent;
++		done = wr_irq(buf, len, &sent);
++		if (!done) {
++			tx_irq = false;		// no byte went: this UART doesn't interrupt as expected, poll from now on
+ 		}
+-		tx_irq = false;		// no byte went: this UART doesn't interrupt as expected, poll from now on
+ 	}
+-	size_t sent = put(buf, len, rtos);
++	if (!done) {
++		sent = put(buf, len, rtos);
++	}
+ 	note_tx();
++	tx_busy = false;
+ 	return sent;
+ }
+ 
+@@ -387,6 +394,6 @@ bool hrc_host_uart_last_rx(uint32_t *ms)
+ 
+ bool hrc_host_uart_last_tx(uint32_t *ms)
+ {
+-	*ms = tx_last_ms;
++	*ms = tx_busy ? hal_millis() : tx_last_ms;	// mid-write: sending now
+ 	return tx_last_seen;
+ }
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 06643c8..5cf498d 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -665,19 +665,22 @@ codeplugPower%Test: codeplugPowerTest.c $(CORE)/codeplug/codeplug.c $(CORE)/code
+ 	$(CC) $(CFLAGS) $(FLASH_HAL) -DPOWER_COUNT=$* -o $@ codeplugPowerTest.c $(CORE)/codeplug/codeplug.c $(CORE)/codeplug/codeplug_kv.c $(CORE)/codeplug/codeplug_tag.c $(CORE)/codeplug/dmr_iddb.c $(CORE)/storage/storage.c
+ 
+ # The calibration curve every board's reader shares
+-TESTS   += calCurveTest
++TESTS   += calCurveTest sqlRssiTest
+ 
+ calCurveTest: calCurveTest.c $(CORE)/radio/cal_curve.h
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ calCurveTest.c
++sqlRssiTest: sqlRssiTest.c $(CORE)/radio/sql_rssi.c $(CORE)/radio/sql_rssi.h $(CORE)/radio/radio_sm.h
++	$(CC) $(CFLAGS) -Wshadow -I$(ROOT)/hal -o $@ sqlRssiTest.c $(CORE)/radio/sql_rssi.c
+ 
+ run: run-flash
+-run-flash: codeplugTest codeplugNoCompactTest calCurveTest codeplugPower2Test codeplugPower3Test codeplugPower9Test
++run-flash: codeplugTest codeplugNoCompactTest calCurveTest sqlRssiTest codeplugPower2Test codeplugPower3Test codeplugPower9Test
+ 	./codeplugPower2Test
+ 	./codeplugPower3Test
+ 	./codeplugPower9Test
+ 	./codeplugTest
+ 	./codeplugNoCompactTest
+ 	./calCurveTest
++	./sqlRssiTest
+ .PHONY: run-flash
+ 
+ # The AT1846S driver: frequency word, register cache and write sequences, on a fake bus
+@@ -1318,8 +1321,8 @@ st7789Test: st7789Test.c $(ROOT)/drivers/display/st7789/st7789.c $(ROOT)/drivers
+ chswitchTest: chswitchTest.c $(ROOT)/drivers/input/chswitch/chswitch.c $(ROOT)/drivers/input/chswitch/chswitch.h
+ 	$(CC) $(CFLAGS) -I$(ROOT)/drivers -Wshadow -o $@ chswitchTest.c $(ROOT)/drivers/input/chswitch/chswitch.c
+ 
+-sharedPttTest: sharedPttTest.c $(ROOT)/drivers/input/sharedptt/shared_ptt.c $(ROOT)/drivers/input/sharedptt/shared_ptt.h
+-	$(CC) $(CFLAGS) -Wshadow -o $@ sharedPttTest.c $(ROOT)/drivers/input/sharedptt/shared_ptt.c
++sharedPttTest: sharedPttTest.c $(ROOT)/drivers/input/sharedptt/shared_ptt.c $(ROOT)/drivers/input/sharedptt/shared_ptt.h $(ROOT)/drivers/input/plugptt/plug_ptt.c
++	$(CC) $(CFLAGS) -Wshadow -o $@ sharedPttTest.c $(ROOT)/drivers/input/sharedptt/shared_ptt.c $(ROOT)/drivers/input/plugptt/plug_ptt.c
+ plugPttTest: plugPttTest.c $(ROOT)/drivers/input/plugptt/plug_ptt.c $(ROOT)/drivers/input/plugptt/plug_ptt.h
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ plugPttTest.c $(ROOT)/drivers/input/plugptt/plug_ptt.c
+ keymatrixTest: keymatrixTest.c $(ROOT)/drivers/input/keymatrix/keymatrix.c $(ROOT)/drivers/input/keymatrix/keymatrix.h
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+index a1cedd4..d364948 100644
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -202,6 +202,28 @@ static void test_helpers(void)
+ 	CHECK(fd6818_dm32_fm_noise(43, 446000000u) > 67);		// both idle readings keep level 1 closed
+ 	CHECK(fd6818_dm32_fm_noise(8, 146520000u) == 0 && fd6818_dm32_fm_noise(255, 446000000u) == 255);
+ 	CHECK(fd6818_dm32_fm_noise(43, 70000000u) == fd6818_noise(43));
++
++	// The carrier limits: glitch over 140 narrow / 120 wide is no carrier
++	CHECK(fd6818_sql_carrier(30, 140, 100, false));
++	CHECK(!fd6818_sql_carrier(30, 141, 100, false));
++	CHECK(!fd6818_sql_carrier(30, 121, 100, true));
++	CHECK(fd6818_sql_carrier(30, 0xAB78, 100, true));	// the glitch count's low byte only
++	// Noise: 82.5 - 0.38 x raw (raw 100, -110 dBm: 44), at most 45, at least 41 narrow / 39 wide
++	CHECK(fd6818_sql_carrier(44, 0, 100, false));
++	CHECK(!fd6818_sql_carrier(45, 0, 100, false));
++	// Raw 104: 42.98, so 43 is over. Raw 105 (an odd raw, half a dB): 42.6
++	CHECK(fd6818_sql_carrier(42, 0, 104, false));
++	CHECK(!fd6818_sql_carrier(43, 0, 104, false));
++	CHECK(!fd6818_sql_carrier(43, 0, 105, false));
++	CHECK(fd6818_sql_carrier(45, 0, 40, false));
++	CHECK(!fd6818_sql_carrier(46, 0, 40, false));
++	CHECK(fd6818_sql_carrier(41, 0, 220, false));
++	CHECK(!fd6818_sql_carrier(42, 0, 220, false));
++	CHECK(fd6818_sql_carrier(39, 0, 220, true));
++	CHECK(!fd6818_sql_carrier(40, 0, 220, true));
++	// All 8 bits of the noise: a reading of 136 is noise, not 8
++	CHECK(!fd6818_sql_carrier(136, 0, 100, false));
++	CHECK(fd6818_sql_carrier(0xFF08, 0, 100, false));
+ }
+ 
+ static void test_frames(void)
+diff --git a/tests/host/plugPttTest.c b/tests/host/plugPttTest.c
+index 14d5d55..204db39 100644
+--- a/tests/host/plugPttTest.c
++++ b/tests/host/plugPttTest.c
+@@ -57,7 +57,34 @@ int main(void)
+ 
+ 	// The clock wrapping while the line is high still arms it
+ 	p = (plug_ptt_t){ 0 };
+-	CHECK(!scan(&p, false, 0xFFFFFFC0u, 200));
++	CHECK(!scan(&p, false, 0xFFFFFF00u, 500));
++	CHECK(p.armed);
++
++	// A line that reads high while it settles at start-up, then falls to rest low (a cable or mic holding it): never
++	// keys, however long it reads high inside the settle time
++	p = (plug_ptt_t){ 0 };
++	CHECK(!scan(&p, false, 0, PLUG_PTT_SETTLE_MS));
++	CHECK(!scan(&p, true, PLUG_PTT_SETTLE_MS, 60000));
++	CHECK(!p.armed);
++
++	// The settle time counts from the first scan, not from the clock's zero: a scan that starts late settles late
++	p = (plug_ptt_t){ 0 };
++	CHECK(!scan(&p, false, 3000, PLUG_PTT_SETTLE_MS));
++	CHECK(!scan(&p, true, 3000 + PLUG_PTT_SETTLE_MS, 5000));
++	CHECK(!p.armed);
++
++	// High through the settle time and after: arms PLUG_PTT_ARM_MS after settling, not before
++	p = (plug_ptt_t){ 0 };
++	CHECK(!scan(&p, false, 0, PLUG_PTT_SETTLE_MS + PLUG_PTT_ARM_MS - 10));
++	CHECK(!p.armed);
++	CHECK(!scan(&p, false, PLUG_PTT_SETTLE_MS + PLUG_PTT_ARM_MS - 10, 20));
++	CHECK(p.armed);
++
++	// The clock wrapping inside the settle time: settles, then arms, on time
++	p = (plug_ptt_t){ 0 };
++	CHECK(!scan(&p, false, 0xFFFFFF80u, PLUG_PTT_SETTLE_MS + PLUG_PTT_ARM_MS - 10));
++	CHECK(!p.armed);
++	CHECK(!scan(&p, false, 0xFFFFFF80u + PLUG_PTT_SETTLE_MS + PLUG_PTT_ARM_MS - 10, 20));
+ 	CHECK(p.armed);
+ 
+ 	if (failures) {
+diff --git a/tests/host/sharedPttTest.c b/tests/host/sharedPttTest.c
+index 3001a4e..9d4f400 100644
+--- a/tests/host/sharedPttTest.c
++++ b/tests/host/sharedPttTest.c
+@@ -37,6 +37,17 @@ static uint32_t press_after(shared_ptt_t *s, bool rx_seen, uint32_t rx, uint32_t
+ 	return NEVER;
+ }
+ 
++// The pin idles high from t for ms, scanned every 10 ms: never a press
++static void idle(shared_ptt_t *s, bool rx_seen, uint32_t rx, uint32_t t, uint32_t ms)
++{
++	for (uint32_t d = 0; d < ms; d += 10) {
++		CHECK(!gate(s, false, rx_seen, rx, t + d));
++	}
++}
++
++// From power-on: the gate's first call at t; the pin idles high long enough to count as idle
++#define IDLE_FROM_START	(PLUG_PTT_SETTLE_MS + PLUG_PTT_ARM_MS + 10u)
++
+ static uint32_t rng = 0x2545F491u;
+ 
+ static uint32_t rnd(uint32_t n)
+@@ -81,6 +92,7 @@ static uint32_t host_traffic(shared_ptt_t *s, uint32_t t0, uint32_t ms)
+ int main(void)
+ {
+ 	shared_ptt_t s = { 0 };
++	idle(&s, false, 0, 0, IDLE_FROM_START);
+ 
+ 	// Released: never pressed, whatever the serial line does
+ 	CHECK(!gate(&s, false, false, 0, 1000));
+@@ -153,13 +165,14 @@ int main(void)
+ 	shared_ptt_t h = { 0 };
+ 	CHECK(host_traffic(&h, 100000, 600000) == 0u);
+ 	CHECK(h.ignored > 0u);
+-	CHECK(!gate(&h, false, true, 700000, 700000 + 5u));
+-	CHECK(press_after(&h, true, 700000, 700000 + SHARED_PTT_QUIET_MS, 10, 100) == SHARED_PTT_HOLD_MS);
++	idle(&h, true, 700000, 700000 + 5u, PLUG_PTT_ARM_MS + 10u);
++	CHECK(press_after(&h, true, 700000, 700200, 10, 100) == SHARED_PTT_HOLD_MS);
+ 
+ 	// The radio's own RF on the cable (a minute keyed, seen on the bench): a burst keyed the radio by the link, RF pulled
+ 	// the line low with garbage flagged characters and no good byte, the gate took it for a press, and the press kept
+ 	// the radio keyed. While the radio transmits, a new low never presses, however long
+ 	shared_ptt_t r = { 0 };
++	idle(&r, true, 790000, 790000, IDLE_FROM_START);
+ 	keyed = true;
+ 	for (uint32_t t = 800000; t < 860000; t += 10) {
+ 		if (t % 170u < 10u) {
+@@ -177,6 +190,7 @@ int main(void)
+ 	// A press held when the radio keys stays held while it transmits: the key grounds the line, nothing arrives. Its own
+ 	// break, and the key's bounce, while it settles, are not noise
+ 	shared_ptt_t k = { 0 };
++	idle(&k, true, 0, 899600, IDLE_FROM_START);
+ 	CHECK(!gate(&k, false, true, 0, 899990));
+ 	CHECK(press_after(&k, true, 0, 900000, 10, 100) == SHARED_PTT_HOLD_MS);
+ 	flagged++;	// the break, reported late
+@@ -238,12 +252,17 @@ int main(void)
+ 	}
+ 	CHECK(!gate(&b, false, false, 0, 601000));
+ 	CHECK(!shared_ptt_stuck(&b, 601000));
+-	CHECK(press_after(&b, false, 0, 601010, 10, 100) == SHARED_PTT_HOLD_MS);	// a key held at power-on, let go, pressed
+-	CHECK(!shared_ptt_stuck(&b, 601200));
++	idle(&b, false, 0, 601000, PLUG_PTT_ARM_MS + 10u);	// a key held at power-on, let go, pressed
++	CHECK(press_after(&b, false, 0, 601200, 10, 100) == SHARED_PTT_HOLD_MS);
++	CHECK(!shared_ptt_stuck(&b, 601400));
+ 
+-	// Latched at the end of host traffic: low from the last good byte on, past the quiet time
++	// Latched at the end of host traffic: the host's last byte and the radio's answer both after the last high read,
++	// low from then on, past the quiet time
+ 	shared_ptt_t e = { 0 };
++	idle(&e, false, 0, 0, IDLE_FROM_START);
+ 	CHECK(!gate(&e, false, true, 1000, 1005));
++	tx_seen = true;
++	tx_ms = 1500;
+ 	for (uint32_t t = 2000; t < 62000; t += 10) {
+ 		CHECK(!gate(&e, true, true, 1995, t));
+ 	}
+@@ -251,9 +270,59 @@ int main(void)
+ 	// A good byte: the line is alive after all
+ 	CHECK(!gate(&e, true, true, 62001, 62010));
+ 	CHECK(!shared_ptt_stuck(&e, 62010));
++	tx_seen = false;
++
++	// A key's bounce frames a good byte as it closes (or a hand mic sends one), with no send of the radio's own since
++	// the line last read high: a press, never the latch (field reports: nothing for 2 s, then the stuck LEDs)
++	shared_ptt_t m = { 0 };
++	idle(&m, false, 0, 9600, IDLE_FROM_START);
++	CHECK(!gate(&m, false, false, 0, 10000));
++	CHECK(press_after(&m, true, 10003, 10003 + SHARED_PTT_QUIET_MS, 10, 100) == SHARED_PTT_HOLD_MS);
++	CHECK(!shared_ptt_stuck(&m, 13000));
++	CHECK(!gate(&m, false, true, 10003, 13010));
++	// The same after the radio answered a host long ago: its old send is from before the high read
++	tx_seen = true;
++	tx_ms = 12000;
++	CHECK(!gate(&m, false, true, 10003, 13020));
++	CHECK(press_after(&m, true, 13023, 13023 + SHARED_PTT_QUIET_MS, 10, 100) == SHARED_PTT_HOLD_MS);
++	tx_seen = false;
++
++	// What the rule gives up: a bounce byte as the key closes, with a send of the radio's own since the last high read
++	// (a host on the cable the radio answers), reads as the latch. Refused and stuck; the next press, after the line
++	// reads high again, keys
++	shared_ptt_t g2 = { 0 };
++	idle(&g2, false, 0, 20000, IDLE_FROM_START);
++	CHECK(!gate(&g2, false, true, 19000, 20400));
++	tx_seen = true;
++	tx_ms = 20404;
++	CHECK(press_after(&g2, true, 20406, 20406 + SHARED_PTT_QUIET_MS, 10, 2500) == NEVER);
++	CHECK(shared_ptt_stuck(&g2, 22500));
++	CHECK(!gate(&g2, false, true, 20406, 22510));
++	CHECK(press_after(&g2, true, 20406, 22520, 10, 100) == SHARED_PTT_HOLD_MS);
++	tx_seen = false;
++
++	// A long answer of the radio's: the host sends during it, the last host byte comes after the last high read and the
++	// line clamps while the radio is still sending. The port reports a write under way as sending now (tx_ms follows the
++	// clock), so the clamp reads as one after the radio's send: never a press
++	shared_ptt_t w = { 0 };
++	idle(&w, false, 0, 30000, IDLE_FROM_START);
++	tx_seen = true;
++	tx_ms = 30500;		// the write starts
++	CHECK(!gate(&w, false, true, 30490, 30500));
++	for (uint32_t t = 30510; t < 31000; t += 10) {
++		tx_ms = t;	// still writing
++		CHECK(!gate(&w, true, true, 30503, t));
++	}
++	tx_ms = 31000;		// the write ends; the line stays clamped
++	for (uint32_t t = 31010; t < 33100; t += 10) {
++		CHECK(!gate(&w, true, true, 30503, t));
++	}
++	CHECK(shared_ptt_stuck(&w, 33100));
++	tx_seen = false;
+ 
+ 	// The clamp lands just after a scan saw the line high: low within the guard of the radio's own send. Never a press
+ 	shared_ptt_t c = { 0 };
++	idle(&c, false, 0, 2000, IDLE_FROM_START + 400u);
+ 	CHECK(!gate(&c, false, true, 3000, 3005));
+ 	tx_seen = true;
+ 	tx_ms = 3008;
+@@ -269,6 +338,46 @@ int main(void)
+ 	CHECK(!shared_ptt_stuck(&c, 123000));
+ 	tx_seen = false;
+ 
++	// Start-up (#716): the pin reads high while the lines settle, then rests low (a cable or mic holding it). Never a
++	// press, however long the high inside the settle time; stuck, so the radio shows it
++	shared_ptt_t u = { 0 };
++	idle(&u, false, 0, 0, PLUG_PTT_SETTLE_MS);
++	for (uint32_t t = PLUG_PTT_SETTLE_MS; t < 60000; t += 10) {
++		CHECK(!gate(&u, true, false, 0, t));
++	}
++	CHECK(shared_ptt_stuck(&u, 60000));
++	CHECK(!u.arm.armed);
++
++	// The settle time counts from the first call, not the clock's zero, and across a clock wrap
++	u = (shared_ptt_t){ 0 };
++	idle(&u, false, 0, 0xFFFFFF80u, PLUG_PTT_SETTLE_MS);
++	CHECK(!u.arm.armed);
++	CHECK(press_after(&u, false, 0, 0xFFFFFF80u + PLUG_PTT_SETTLE_MS, 10, 5000) == NEVER);
++	// and arms across the wrap: idle high after the settle time, then a press
++	u = (shared_ptt_t){ 0 };
++	idle(&u, false, 0, 0xFFFFFF80u, IDLE_FROM_START);
++	CHECK(u.arm.armed);
++	CHECK(press_after(&u, false, 0, 0xFFFFFF80u + IDLE_FROM_START, 10, 100) == SHARED_PTT_HOLD_MS);
++
++	// High through start-up and after: idle only PLUG_PTT_ARM_MS after the settle time, not before
++	u = (shared_ptt_t){ 0 };
++	idle(&u, false, 0, 5000, PLUG_PTT_SETTLE_MS + PLUG_PTT_ARM_MS);
++	CHECK(!u.arm.armed);
++	idle(&u, false, 0, 5000 + PLUG_PTT_SETTLE_MS + PLUG_PTT_ARM_MS, 20);
++	CHECK(u.arm.armed);
++	CHECK(press_after(&u, false, 0, 5400, 10, 100) == SHARED_PTT_HOLD_MS);
++
++	// After the settle time, glitches high shorter than the idle time don't count
++	u = (shared_ptt_t){ 0 };
++	idle(&u, false, 0, 0, PLUG_PTT_SETTLE_MS);
++	for (uint32_t t = PLUG_PTT_SETTLE_MS; t < 10000; t += 200) {
++		idle(&u, false, 0, t, 50);
++		for (uint32_t d = 50; d < 200; d += 10) {
++			CHECK(!gate(&u, true, false, 0, t + d));
++		}
++	}
++	CHECK(!u.arm.armed);
++
+ 	if (failures == 0) {
+ 		printf("sharedPttTest: all passed\n");
+ 	}
+diff --git a/tests/host/sqlRssiTest.c b/tests/host/sqlRssiTest.c
+new file mode 100644
+index 0000000..51f039f
+--- /dev/null
++++ b/tests/host/sqlRssiTest.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// A squelch reading from signal strength (core/radio/sql_rssi.c): the core's one squelch opens at each level exactly
++// at the calibration's threshold and closes where the level below opens
++#include <stdio.h>
++#include <string.h>
++#include "radio/sql_rssi.h"
++
++static int failures;
++
++// The core's line for a level (radio_sm.c radio_sm_squelch_open_below), from its constants
++static uint8_t open_below(uint8_t level)
++{
++	return (uint8_t)(RADIO_SQL_OPEN_L1 - (level - 1) * RADIO_SQL_DB_PER_STEP);
++}
++
++#define CHECK(cond) do { if (!(cond)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
++
++static void levels_open_at_thresholds(const int16_t open[RADIO_SQUELCH_MAX])
++{
++	for (int16_t rssi = -160; rssi <= 0; rssi++) {
++		uint8_t n = radio_sql_rssi_noise(open, rssi);
++		for (uint8_t lvl = 1; lvl <= RADIO_SQUELCH_MAX; lvl++) {
++			uint8_t line = open_below(lvl);
++			CHECK((n < line) == (rssi >= open[lvl - 1]));
++			// The core holds a level open while the reading is under its line plus RADIO_SQL_HYST_DB: down to the
++			// level below's threshold; level 1 closes 3 dB under its own
++			int16_t close_below = lvl == 1 ? (int16_t)(open[0] - (RADIO_SQL_HYST_DB - 1)) : open[lvl - 2];
++			CHECK((n < line + RADIO_SQL_HYST_DB) == (rssi >= close_below));
++			// No carrier closes every level
++			CHECK(RADIO_SQL_NO_CARRIER >= line + RADIO_SQL_HYST_DB);
++		}
++		// Weaker never reads less noise
++		if (rssi > -160) {
++			CHECK(radio_sql_rssi_noise(open, (int16_t)(rssi - 1)) >= n);
++		}
++	}
++}
++
++int main(void)
++{
++	// 1 dB a level, as calibration pages hold them
++	int16_t page[RADIO_SQUELCH_MAX] = { -98, -97, -96, -95, -94, -93, -92, -91, -90 };
++	CHECK(radio_sql_rssi_levels(page));
++	CHECK(page[0] == -98 && page[8] == -90);
++	levels_open_at_thresholds(page);
++	// A few dB apart, and uneven gaps
++	int16_t spread[RADIO_SQUELCH_MAX] = { -124, -122, -120, -117, -114, -111, -108, -104, -100 };
++	CHECK(radio_sql_rssi_levels(spread));
++	levels_open_at_thresholds(spread);
++	int16_t uneven[RADIO_SQUELCH_MAX] = { -130, -129, -128, -110, -109, -108, -90, -89, -60 };
++	CHECK(radio_sql_rssi_levels(uneven));
++	levels_open_at_thresholds(uneven);
++
++	// Equal entries: moved 1 dB apart, so each level keeps a close point under its open point
++	int16_t flat[RADIO_SQUELCH_MAX] = { -98, -98, -98, -95, -95, -94, -94, -94, -90 };
++	const int16_t flat_want[RADIO_SQUELCH_MAX] = { -98, -97, -96, -95, -94, -93, -92, -91, -90 };
++	CHECK(radio_sql_rssi_levels(flat));
++	CHECK(memcmp(flat, flat_want, sizeof(flat)) == 0);
++	levels_open_at_thresholds(flat);
++	// A run of equal entries is judged on the values read, not the moved ones
++	int16_t run[RADIO_SQUELCH_MAX] = { -33, -33, -33, -33, -33, -33, -33, -33, -33 };
++	CHECK(radio_sql_rssi_levels(run));
++	CHECK(run[0] == -33 && run[8] == -25);
++	levels_open_at_thresholds(run);
++	// A tighter level that opens on less signal: not thresholds
++	int16_t bad[RADIO_SQUELCH_MAX] = { -98, -97, -96, -95, -99, -93, -92, -91, -90 };
++	CHECK(!radio_sql_rssi_levels(bad));
++
++	// An empty channel well under level 1 reads far over every line; a strong carrier far under level 9's
++	CHECK(radio_sql_rssi_noise(spread, -150) >= open_below(1) + RADIO_SQL_FAST_CLOSE_DB);
++	CHECK(radio_sql_rssi_noise(spread, -40) == 0);
++	CHECK(radio_sql_rssi_noise(spread, -160) == RADIO_SQL_OPEN_L1 + 36);
++
++	if (failures == 0) {
++		printf("sqlRssiTest: all passed\n");
++	}
++	return failures != 0;
++}
